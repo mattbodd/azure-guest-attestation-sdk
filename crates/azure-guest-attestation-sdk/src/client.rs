@@ -30,10 +30,11 @@
 
 use crate::error::SdkError;
 pub use crate::evidence::{CvmEvidence, DeviceEvidence};
-use crate::evidence::{PcrEntry, TpmInfo};
+use crate::evidence::{PcrEntry, PlatformDataSource, TeeProof, TeeProofInput, TpmInfo};
+use crate::guest_attest::imds::ImdsPlatformDataSource;
 use crate::guest_attest::{
     self, GuestAttestationParameters, IsolationEvidence, IsolationInfo, IsolationType, MaaProvider,
-    OsInfo, TeeProof,
+    OsInfo,
 };
 use crate::report::{self, CvmAttestationReport, CvmReportType};
 use crate::tpm::attestation;
@@ -445,7 +446,7 @@ impl AttestationClient {
             .and_then(|o| o.client_payload.as_deref())
             .unwrap_or("");
 
-        let isolation = build_isolation_info(cvm_evidence, endorsement)?;
+        let isolation = build_isolation_info(cvm_evidence, endorsement, &ImdsPlatformDataSource)?;
 
         let params = GuestAttestationParameters {
             protocol_version: "2.0".into(),
@@ -719,10 +720,12 @@ fn make_provider(provider: &Provider) -> Box<dyn guest_attest::AttestationProvid
 /// Build the `IsolationInfo` from CVM evidence and optional endorsement.
 ///
 /// When `evidence` is `None` (TrustedLaunch VMs) the result carries
-/// [`IsolationType::TrustedLaunch`] with no TEE evidence.
+/// [`IsolationType::TrustedLaunch`] with no TEE evidence. Platform data that
+/// `evidence` and `endorsement` do not supply is fetched from `platform`.
 fn build_isolation_info(
     evidence: Option<&CvmEvidence>,
     endorsement: Option<&Endorsement>,
+    platform: &impl PlatformDataSource,
 ) -> crate::error::Result<IsolationInfo> {
     let evidence = match evidence {
         Some(ev) => ev,
@@ -733,59 +736,29 @@ fn build_isolation_info(
             });
         }
     };
-    match evidence.report_type {
-        CvmReportType::SnpVmReport => {
-            let vcek_chain = match endorsement {
-                Some(e) if e.kind == EndorsementKind::Vcek => e.data.clone(),
-                _ => {
-                    // Auto-fetch if not provided
-                    let imds = guest_attest::ImdsClient::new();
-                    imds.get_vcek_chain()?
-                }
-            };
-            Ok(IsolationInfo {
-                vm_type: IsolationType::SevSnp,
-                evidence: Some(IsolationEvidence {
-                    tee_proof: TeeProof::Snp {
-                        snp_report: evidence.tee_report.clone(),
-                        vcek_chain,
-                    },
-                    runtime_data: evidence.runtime_data.clone(),
-                }),
-            })
-        }
-        CvmReportType::TdxVmReport => {
-            let td_quote = if !evidence.platform_quote.is_empty() {
-                evidence.platform_quote.clone()
-            } else {
-                // Auto-fetch TD quote
-                let imds = guest_attest::ImdsClient::new();
-                imds.get_td_quote(&evidence.tee_report)?
-            };
-            Ok(IsolationInfo {
-                vm_type: IsolationType::Tdx,
-                evidence: Some(IsolationEvidence {
-                    tee_proof: TeeProof::Tdx { td_quote },
-                    runtime_data: evidence.runtime_data.clone(),
-                }),
-            })
-        }
-        report_type => Err(SdkError::Parse(format!(
+    let source = TeeProofInput::from_evidence(evidence, endorsement).map_err(|report_type| {
+        SdkError::Parse(format!(
             "Unsupported report type for attestation: {report_type:?}"
-        ))),
-    }
+        ))
+    })?;
+    let tee_proof = source.resolve(platform)?;
+    let vm_type = match &tee_proof {
+        TeeProof::Snp { .. } => IsolationType::SevSnp,
+        TeeProof::Tdx { .. } => IsolationType::Tdx,
+    };
+    Ok(IsolationInfo {
+        vm_type,
+        evidence: Some(IsolationEvidence {
+            tee_proof,
+            runtime_data: evidence.runtime_data.clone(),
+        }),
+    })
 }
 
 #[cfg(test)]
-#[expect(
-    unsafe_code,
-    clippy::undocumented_unsafe_blocks,
-    clippy::multiple_unsafe_ops_per_block,
-    reason = "injectorpp patching uses its unchecked API; see copilot-instructions §6.2"
-)]
 mod tests {
     use super::*;
-    use std::io;
+    use crate::evidence::FakePlatformDataSource;
 
     #[test]
     fn provider_maa_shorthand() {
@@ -900,7 +873,7 @@ mod tests {
 
     #[test]
     fn build_isolation_info_no_evidence_gives_trusted_launch() {
-        let info = build_isolation_info(None, None).unwrap();
+        let info = build_isolation_info(None, None, &FakePlatformDataSource::default()).unwrap();
         assert!(matches!(info.vm_type, IsolationType::TrustedLaunch));
         assert!(info.evidence.is_none());
     }
@@ -919,7 +892,14 @@ mod tests {
             data: vec![0xDD; 128],
             endorsement_response: None,
         };
-        let info = build_isolation_info(Some(&evidence), Some(&endorsement)).unwrap();
+        // The default fake fails any fetch, so success proves the supplied
+        // endorsement was reused.
+        let info = build_isolation_info(
+            Some(&evidence),
+            Some(&endorsement),
+            &FakePlatformDataSource::default(),
+        )
+        .unwrap();
         assert!(matches!(info.vm_type, IsolationType::SevSnp));
         let ev = info.evidence.unwrap();
         match &ev.tee_proof {
@@ -945,7 +925,10 @@ mod tests {
             runtime_data: vec![0xEE; 32],
             platform_quote: td_quote.clone(),
         };
-        let info = build_isolation_info(Some(&evidence), None).unwrap();
+        // The default fake fails any fetch, so success proves the supplied
+        // platform quote was reused.
+        let info = build_isolation_info(Some(&evidence), None, &FakePlatformDataSource::default())
+            .unwrap();
         assert!(matches!(info.vm_type, IsolationType::Tdx));
         let ev = info.evidence.unwrap();
         match &ev.tee_proof {
@@ -965,7 +948,8 @@ mod tests {
             runtime_data: vec![],
             platform_quote: vec![],
         };
-        let err = build_isolation_info(Some(&evidence), None).unwrap_err();
+        let err = build_isolation_info(Some(&evidence), None, &FakePlatformDataSource::default())
+            .unwrap_err();
         assert!(
             err.to_string().contains("Unsupported"),
             "expected unsupported error: {err}"
@@ -973,33 +957,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // build_isolation_info — auto-fetch paths (injectorpp mocked)
+    // build_isolation_info — platform fetch paths
     // -----------------------------------------------------------------------
 
-    fn fake_get_vcek_chain(_self: &guest_attest::ImdsClient) -> io::Result<Vec<u8>> {
-        Ok(b"mocked-vcek-chain-data".to_vec())
-    }
-
-    fn fake_get_td_quote(_self: &guest_attest::ImdsClient, _report: &[u8]) -> io::Result<Vec<u8>> {
-        Ok(vec![0xDD; 256])
-    }
-
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "injectorpp patches machine code, which Miri cannot interpret"
-    )]
-    fn build_isolation_info_snp_auto_fetch_vcek() {
-        use injectorpp::interface::injector::*;
-        let mut injector = InjectorPP::new();
-        unsafe {
-            injector
-                .when_called_unchecked(injectorpp::func_unchecked!(
-                    guest_attest::ImdsClient::get_vcek_chain
-                ))
-                .will_execute_raw_unchecked(injectorpp::func_unchecked!(fake_get_vcek_chain));
-        }
-
+    fn build_isolation_info_snp_fetches_vcek_from_platform() {
         let evidence = CvmEvidence {
             report_type: CvmReportType::SnpVmReport,
             tee_report: vec![0xAA; report::SNP_VM_REPORT_SIZE],
@@ -1007,42 +969,39 @@ mod tests {
             runtime_data: vec![0xCC; 64],
             platform_quote: vec![],
         };
-        // No endorsement → triggers IMDS auto-fetch for VCEK chain
-        let info = build_isolation_info(Some(&evidence), None).unwrap();
+        let platform = FakePlatformDataSource {
+            vcek_chain: Some(b"fetched-vcek-chain".to_vec()),
+            ..FakePlatformDataSource::default()
+        };
+        let info = build_isolation_info(Some(&evidence), None, &platform).unwrap();
+        assert_eq!(platform.vcek_calls.get(), 1);
+        assert!(platform.reports.borrow().is_empty());
         assert!(matches!(info.vm_type, IsolationType::SevSnp));
         let ev = info.evidence.unwrap();
         match &ev.tee_proof {
             TeeProof::Snp { vcek_chain, .. } => {
-                assert_eq!(vcek_chain, b"mocked-vcek-chain-data");
+                assert_eq!(vcek_chain, b"fetched-vcek-chain");
             }
             _ => panic!("expected Snp proof"),
         }
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "injectorpp patches machine code, which Miri cannot interpret"
-    )]
-    fn build_isolation_info_tdx_auto_fetch_td_quote() {
-        use injectorpp::interface::injector::*;
-        let mut injector = InjectorPP::new();
-        unsafe {
-            injector
-                .when_called_unchecked(injectorpp::func_unchecked!(
-                    guest_attest::ImdsClient::get_td_quote
-                ))
-                .will_execute_raw_unchecked(injectorpp::func_unchecked!(fake_get_td_quote));
-        }
-
+    fn build_isolation_info_tdx_fetches_td_quote_from_platform() {
         let evidence = CvmEvidence {
             report_type: CvmReportType::TdxVmReport,
             tee_report: vec![0xAA; report::TDX_VM_REPORT_SIZE],
             runtime_claims: None,
             runtime_data: vec![0xEE; 32],
-            platform_quote: vec![], // empty → triggers auto-fetch
+            platform_quote: vec![],
         };
-        let info = build_isolation_info(Some(&evidence), None).unwrap();
+        let platform = FakePlatformDataSource {
+            td_quote: Some(vec![0xDD; 256]),
+            ..FakePlatformDataSource::default()
+        };
+        let info = build_isolation_info(Some(&evidence), None, &platform).unwrap();
+        assert_eq!(platform.reports.into_inner(), [evidence.tee_report]);
+        assert_eq!(platform.vcek_calls.get(), 0);
         assert!(matches!(info.vm_type, IsolationType::Tdx));
         let ev = info.evidence.unwrap();
         match &ev.tee_proof {
@@ -1051,6 +1010,23 @@ mod tests {
             }
             _ => panic!("expected Tdx proof"),
         }
+    }
+
+    #[test]
+    fn build_isolation_info_propagates_platform_error() {
+        let evidence = CvmEvidence {
+            report_type: CvmReportType::SnpVmReport,
+            tee_report: vec![0xAA; report::SNP_VM_REPORT_SIZE],
+            runtime_claims: None,
+            runtime_data: vec![],
+            platform_quote: vec![],
+        };
+        let err = build_isolation_info(Some(&evidence), None, &FakePlatformDataSource::default())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unexpected VCEK chain fetch"),
+            "expected platform error: {err}"
+        );
     }
 
     // -----------------------------------------------------------------------

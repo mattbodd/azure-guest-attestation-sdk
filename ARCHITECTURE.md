@@ -59,7 +59,7 @@ these steps, each of which can also be called independently:
 2. get_cvm_evidence()          → CvmEvidence (TEE report, runtime claims)
                                   Falls back to TrustedLaunch when CVM
                                   report NV index is absent.
-3. get_device_evidence(opts)   → DeviceEvidence (TpmInfo + ephemeral key handle)
+3. get_device_evidence(opts)   → DeviceEvidence (TpmInfo + PCR indices)
                                   DeviceEvidenceOptions selects device type + PCRs
 4. create_attestation_report() → AttestationReport (JSON request body)
 5. submit_to_provider()        → token (with retry + backoff)
@@ -93,12 +93,12 @@ crates/azure-guest-attestation-sdk/src/
 ├── endorsement.rs    # ThimClient — TDX endorsement retrieval from Azure THIM
 ├── endpoint.rs       # MAA regional endpoint selection
 ├── error.rs          # SDK error types
-├── evidence.rs       # CVM and TPM evidence, PCR entries and TEE proofs
+├── evidence.rs       # CVM and TPM evidence, PCR entries and TEE proof resolution
 ├── parse.rs          # Stateless parsing functions (no TPM / network)
 ├── guest_attest/
 │   ├── mod.rs        # Attestation types, payload builders, TCG log collection
 │   ├── provider.rs   # AttestationProvider trait, MaaProvider, LoopbackProvider
-│   └── imds.rs       # ImdsClient for platform endorsements (VCEK chain, TD Quote)
+│   └── imds.rs       # IMDS access to platform data (VCEK chain, TD Quote)
 ├── report.rs         # CvmAttestationReport, CvmReportType, RuntimeClaims
 ├── tee_report/
 │   ├── mod.rs        # Pretty-print dispatchers
@@ -182,9 +182,17 @@ let report = client.create_attestation_report(&device_evidence, Some(&cvm_eviden
 // submit report.json to your own provider, or use submit_to_provider()
 ```
 
-### DeviceEvidence bundles TPM artifacts
+### Evidence is independent of the verifier
 
-`DeviceEvidence` wraps the serializable `TpmInfo` (AK cert, PCR quote, ephemeral key, etc.) together with the ephemeral key handle and PCR indices. This ensures the handle — needed later for `decrypt_token()` — is never lost when collecting evidence separately from attestation.
+`DeviceEvidence` bundles `TpmInfo` (AK certificate, PCR quote, ephemeral key public
+area and certification) and PCR indices, not a live TPM handle. `CvmEvidence`
+contains the TEE report, runtime data and an optional platform quote.
+
+Following [RATS terminology](https://www.rfc-editor.org/rfc/rfc9334.html#section-3),
+a TD Quote is Evidence, whereas a VCEK chain supplies endorsement material.
+`TeeProofInput::resolve` reuses supplied data and requests only missing artifacts
+from a `PlatformDataSource`. The IMDS adapter retrieves those artifacts; it is
+not itself the Endorser.
 
 ### Provider is an enum, not a trait
 

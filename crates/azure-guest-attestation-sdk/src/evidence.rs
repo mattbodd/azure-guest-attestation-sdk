@@ -4,8 +4,10 @@
 //! Evidence collected from the guest and the TEE, independent of the verifier.
 
 use crate::report::{CvmReportType, RuntimeClaims};
+use crate::{Endorsement, EndorsementKind};
 use base64::Engine;
 use serde::{Serialize, Serializer};
+use std::io;
 
 /// TEE evidence collected from the CVM hardware.
 #[derive(Debug, Clone)]
@@ -100,6 +102,107 @@ where
 {
     let s = base64::engine::general_purpose::STANDARD.encode(data);
     serializer.serialize_str(&s)
+}
+
+/// Source of the platform data that completes TEE evidence for appraisal.
+///
+/// Production code uses IMDS; tests substitute a fake so the
+/// reuse-or-fetch rules in [`TeeProofInput::resolve`] run without network access.
+pub(crate) trait PlatformDataSource {
+    /// Fetch the AMD SEV-SNP VCEK certificate chain (PEM).
+    fn vcek_chain(&self) -> io::Result<Vec<u8>>;
+    /// Fetch the Intel TDX TD Quote for `tdx_report`.
+    fn td_quote(&self, tdx_report: &[u8]) -> io::Result<Vec<u8>>;
+}
+
+/// TEE evidence and any caller-supplied platform data, awaiting resolution
+/// into a [`TeeProof`].
+pub(crate) enum TeeProofInput<'a> {
+    Snp {
+        report: &'a [u8],
+        endorsement: Option<&'a Endorsement>,
+    },
+    Tdx {
+        report: &'a [u8],
+        platform_quote: &'a [u8],
+    },
+}
+
+impl<'a> TeeProofInput<'a> {
+    pub(crate) fn from_evidence(
+        evidence: &'a CvmEvidence,
+        endorsement: Option<&'a Endorsement>,
+    ) -> Result<Self, CvmReportType> {
+        match evidence.report_type {
+            CvmReportType::SnpVmReport => Ok(Self::Snp {
+                report: &evidence.tee_report,
+                endorsement,
+            }),
+            CvmReportType::TdxVmReport => Ok(Self::Tdx {
+                report: &evidence.tee_report,
+                platform_quote: &evidence.platform_quote,
+            }),
+            unsupported => Err(unsupported),
+        }
+    }
+
+    pub(crate) fn resolve(self, platform: &impl PlatformDataSource) -> io::Result<TeeProof> {
+        match self {
+            Self::Snp {
+                report,
+                endorsement,
+            } => {
+                let vcek_chain = match endorsement {
+                    Some(e) if e.kind == EndorsementKind::Vcek => e.data.clone(),
+                    _ => platform.vcek_chain()?,
+                };
+                Ok(TeeProof::Snp {
+                    snp_report: report.to_vec(),
+                    vcek_chain,
+                })
+            }
+            Self::Tdx {
+                report,
+                platform_quote,
+            } => {
+                let td_quote = if platform_quote.is_empty() {
+                    platform.td_quote(report)?
+                } else {
+                    platform_quote.to_vec()
+                };
+                Ok(TeeProof::Tdx { td_quote })
+            }
+        }
+    }
+}
+
+/// [`PlatformDataSource`] for tests. Returns the configured data and fails any fetch
+/// left unconfigured, so `FakePlatformDataSource::default()` proves supplied platform
+/// data is reused rather than fetched.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct FakePlatformDataSource {
+    pub(crate) vcek_chain: Option<Vec<u8>>,
+    pub(crate) td_quote: Option<Vec<u8>>,
+    pub(crate) vcek_calls: std::cell::Cell<usize>,
+    pub(crate) reports: std::cell::RefCell<Vec<Vec<u8>>>,
+}
+
+#[cfg(test)]
+impl PlatformDataSource for FakePlatformDataSource {
+    fn vcek_chain(&self) -> io::Result<Vec<u8>> {
+        self.vcek_calls.set(self.vcek_calls.get() + 1);
+        self.vcek_chain
+            .clone()
+            .ok_or_else(|| io::Error::other("unexpected VCEK chain fetch"))
+    }
+
+    fn td_quote(&self, tdx_report: &[u8]) -> io::Result<Vec<u8>> {
+        self.reports.borrow_mut().push(tdx_report.to_vec());
+        self.td_quote
+            .clone()
+            .ok_or_else(|| io::Error::other("unexpected TD Quote fetch"))
+    }
 }
 
 #[cfg(test)]
