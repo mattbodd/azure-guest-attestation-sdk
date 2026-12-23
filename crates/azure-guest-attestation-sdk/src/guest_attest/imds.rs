@@ -16,6 +16,27 @@ use serde::de::DeserializeOwned;
 use std::io;
 use std::time::Duration;
 
+use crate::evidence::{PlatformDataSource, TdQuote, TdReport, VcekChain};
+
+/// [`PlatformDataSource`] backed by IMDS.
+///
+/// Creates an [`ImdsClient`] only when a fetch is needed, so callers that
+/// supply the endorsement or platform quote never build an HTTP client.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ImdsPlatformDataSource;
+
+impl PlatformDataSource for ImdsPlatformDataSource {
+    fn vcek_chain(&self) -> io::Result<VcekChain> {
+        ImdsClient::new().get_vcek_chain().map(VcekChain::from)
+    }
+
+    fn td_quote(&self, tdx_report: &TdReport<'_>) -> io::Result<TdQuote> {
+        ImdsClient::new()
+            .get_td_quote(tdx_report.as_ref())
+            .map(TdQuote::from)
+    }
+}
+
 const THROTTLE_MAX_ATTEMPTS: u32 = 4;
 const THROTTLE_BASE_DELAY: Duration = Duration::from_secs(2);
 

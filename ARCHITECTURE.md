@@ -59,7 +59,7 @@ these steps, each of which can also be called independently:
 2. get_cvm_evidence()          → CvmEvidence (TEE report, runtime claims)
                                   Falls back to TrustedLaunch when CVM
                                   report NV index is absent.
-3. get_device_evidence(opts)   → DeviceEvidence (TpmInfo + ephemeral key handle)
+3. get_device_evidence(opts)   → DeviceEvidence (TpmInfo + PCR indices)
                                   DeviceEvidenceOptions selects device type + PCRs
 4. create_attestation_report() → AttestationReport (JSON request body)
 5. submit_to_provider()        → token (with retry + backoff)
@@ -93,12 +93,12 @@ crates/azure-guest-attestation-sdk/src/
 ├── endorsement.rs    # ThimClient — TDX endorsement retrieval from Azure THIM
 ├── endpoint.rs       # MAA regional endpoint selection
 ├── error.rs          # SDK error types
-├── evidence.rs       # CVM and TPM evidence, PCR entries and TEE proofs
+├── evidence.rs       # CVM and TPM evidence, PCR entries and TEE proof resolution
 ├── parse.rs          # Stateless parsing functions (no TPM / network)
 ├── guest_attest/
 │   ├── mod.rs        # Attestation types, payload builders, TCG log collection
 │   ├── provider.rs   # AttestationProvider trait, MaaProvider, LoopbackProvider
-│   └── imds.rs       # ImdsClient for platform endorsements (VCEK chain, TD Quote)
+│   └── imds.rs       # IMDS access to platform data (VCEK chain, TD Quote)
 ├── report.rs         # CvmAttestationReport, CvmReportType, RuntimeClaims
 ├── tee_report/
 │   ├── mod.rs        # Pretty-print dispatchers
@@ -182,9 +182,42 @@ let report = client.create_attestation_report(&device_evidence, Some(&cvm_eviden
 // submit report.json to your own provider, or use submit_to_provider()
 ```
 
-### DeviceEvidence bundles TPM artifacts
+### Evidence is independent of the verifier
 
-`DeviceEvidence` wraps the serializable `TpmInfo` (AK cert, PCR quote, ephemeral key, etc.) together with the ephemeral key handle and PCR indices. This ensures the handle — needed later for `decrypt_token()` — is never lost when collecting evidence separately from attestation.
+`DeviceEvidence` bundles `TpmInfo` (AK certificate, PCR quote, ephemeral key public
+area and certification) and PCR indices, not a live TPM handle. `CvmEvidence`
+contains the TEE report, runtime data and an optional platform quote.
+
+Following [RATS terminology](https://www.rfc-editor.org/rfc/rfc9334.html#section-3),
+a TD Quote is Evidence, whereas a VCEK chain supplies endorsement material.
+Internally, `SnpReport` and `TdReport` distinguish locally collected reports;
+`TdQuote` is the output of quote generation, and `VcekChain` is endorsement
+material. `SnpProof::new(report, chain)` and `TdxProof::new(quote)` compose
+complete artifacts without I/O. They do not share a report-conversion trait:
+TDX submission uses the quote, not the TD Report used to obtain it.
+
+The client explicitly matches the report type, reuses supplied artifacts or
+calls the typed `PlatformDataSource::vcek_chain` / `td_quote` operation, then
+assembles `IsolationInfo::from_proof`. The IMDS adapter retrieves artifacts; it
+is not itself the Endorser. There is no workflow-state enum or fetch-capable
+proof constructor. No CVM evidence is an explicit
+TrustedLaunch branch, with no platform fetch. The public
+`create_attestation_report` remains an orchestration API: it also detects the OS
+and collects TCG logs, preserving its existing behavior.
+
+`CvmEvidence`, `Endorsement`, and the public `TeeProof` retain their existing
+fields and variants as compatibility boundaries. Adapters translate their
+discriminants and empty-quote convention into typed artifacts. `From<SnpProof>`
+and `From<TdxProof>` convert complete artifacts into the single `TeeProof` enum
+before request assembly; there is no parallel internal proof enum. The artifact
+wrappers distinguish roles, not parsed validity, authenticity, or successful
+appraisal. Runtime data remains the original bytes, not re-serialized claims.
+
+In a future breaking release, expose typed reports and completed evidence
+separately, replace the endorsement kind/data container with specific endorsement
+types (including THIM/CoRIM material), and replace the legacy proof fields with
+typed components. Keep retrieval settings such as THIM region separate from
+the returned endorsement. Do not remove the convenience attestation workflow.
 
 ### Provider is an enum, not a trait
 

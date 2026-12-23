@@ -6,6 +6,7 @@
 use crate::report::{CvmReportType, RuntimeClaims};
 use base64::Engine;
 use serde::{Serialize, Serializer};
+use std::io;
 
 /// TEE evidence collected from the CVM hardware.
 #[derive(Debug, Clone)]
@@ -23,6 +24,123 @@ pub struct CvmEvidence {
     pub platform_quote: Vec<u8>,
 }
 
+impl CvmEvidence {
+    /// Adapt the legacy empty-quote sentinel to an optional typed artifact.
+    pub(crate) fn td_quote(&self) -> Option<TdQuote> {
+        (self.report_type == CvmReportType::TdxVmReport && !self.platform_quote.is_empty())
+            .then(|| TdQuote::from(self.platform_quote.clone()))
+    }
+}
+
+// These types distinguish artifact roles, not validity or authenticity. Legacy
+// callers may supply arbitrary bytes; parsing and verification remain separate.
+/// A borrowed SNP report, without parsed or verified contents.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SnpReport<'a>(&'a [u8]);
+
+impl<'a> SnpReport<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+}
+
+/// A borrowed TD Report, used as input to TD Quote generation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TdReport<'a>(&'a [u8]);
+
+impl<'a> TdReport<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl AsRef<[u8]> for TdReport<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.0
+    }
+}
+
+/// A TD Quote, without parsed or verified contents.
+#[derive(Debug, Clone)]
+pub(crate) struct TdQuote(Vec<u8>);
+
+impl From<Vec<u8>> for TdQuote {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+/// VCEK certificate-chain bytes, distinct from TDX endorsement material.
+#[derive(Debug, Clone)]
+pub(crate) struct VcekChain(Vec<u8>);
+
+impl From<Vec<u8>> for VcekChain {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+/// A locally collected report, independent of endorsement or quote retrieval.
+#[derive(Debug)]
+pub(crate) enum TeeReport<'a> {
+    Snp(SnpReport<'a>),
+    Tdx(TdReport<'a>),
+}
+
+impl<'a> TryFrom<&'a CvmEvidence> for TeeReport<'a> {
+    type Error = CvmReportType;
+
+    fn try_from(evidence: &'a CvmEvidence) -> Result<Self, Self::Error> {
+        match evidence.report_type {
+            CvmReportType::SnpVmReport => Ok(Self::Snp(SnpReport::new(&evidence.tee_report))),
+            CvmReportType::TdxVmReport => Ok(Self::Tdx(TdReport::new(&evidence.tee_report))),
+            unsupported => Err(unsupported),
+        }
+    }
+}
+
+/// SNP evidence composed with the endorsement material needed for submission.
+#[derive(Debug)]
+pub(crate) struct SnpProof<'a> {
+    report: SnpReport<'a>,
+    vcek_chain: VcekChain,
+}
+
+impl<'a> SnpProof<'a> {
+    pub(crate) fn new(report: SnpReport<'a>, vcek_chain: VcekChain) -> Self {
+        Self { report, vcek_chain }
+    }
+}
+
+/// TDX evidence ready for submission; a TD Report alone is insufficient.
+#[derive(Debug)]
+pub(crate) struct TdxProof {
+    quote: TdQuote,
+}
+
+impl TdxProof {
+    pub(crate) fn new(quote: TdQuote) -> Self {
+        Self { quote }
+    }
+}
+
+impl From<SnpProof<'_>> for TeeProof {
+    fn from(proof: SnpProof<'_>) -> Self {
+        Self::Snp {
+            snp_report: proof.report.0.to_vec(),
+            vcek_chain: proof.vcek_chain.0,
+        }
+    }
+}
+
+impl From<TdxProof> for TeeProof {
+    fn from(proof: TdxProof) -> Self {
+        Self::Tdx {
+            td_quote: proof.quote.0,
+        }
+    }
+}
+
 /// TPM device evidence collected for attestation.
 ///
 /// Bundles the serializable [`TpmInfo`] (for the guest attestation JSON request).
@@ -35,6 +153,9 @@ pub struct DeviceEvidence {
 }
 
 /// TEE proof types (subset for SNP + TDX).
+// TODO(next breaking release): replace these raw Vec fields with owned typed
+// proof components. Keep the current variants and fields until then because
+// downstream callers construct and match them directly.
 #[derive(Debug, Clone)]
 pub enum TeeProof {
     /// AMD SEV-SNP proof.
@@ -102,9 +223,130 @@ where
     serializer.serialize_str(&s)
 }
 
+/// Source of the platform data that completes TEE evidence for appraisal.
+///
+/// Production code uses IMDS; tests substitute a fake. Callers explicitly
+/// choose which operation to perform before assembling a proof.
+pub(crate) trait PlatformDataSource {
+    /// Fetch the AMD SEV-SNP VCEK certificate chain (PEM).
+    fn vcek_chain(&self) -> io::Result<VcekChain>;
+    /// Fetch the Intel TDX TD Quote for `tdx_report`.
+    fn td_quote(&self, tdx_report: &TdReport<'_>) -> io::Result<TdQuote>;
+}
+
+/// [`PlatformDataSource`] for tests. Returns the configured data and fails any fetch
+/// left unconfigured, so `FakePlatformDataSource::default()` proves supplied platform
+/// data is reused rather than fetched.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct FakePlatformDataSource {
+    pub(crate) vcek_chain: Option<Vec<u8>>,
+    pub(crate) td_quote: Option<Vec<u8>>,
+    pub(crate) vcek_calls: std::cell::Cell<usize>,
+    pub(crate) reports: std::cell::RefCell<Vec<Vec<u8>>>,
+}
+
+#[cfg(test)]
+impl PlatformDataSource for FakePlatformDataSource {
+    fn vcek_chain(&self) -> io::Result<VcekChain> {
+        self.vcek_calls.set(self.vcek_calls.get() + 1);
+        self.vcek_chain
+            .clone()
+            .map(VcekChain::from)
+            .ok_or_else(|| io::Error::other("unexpected VCEK chain fetch"))
+    }
+
+    fn td_quote(&self, tdx_report: &TdReport<'_>) -> io::Result<TdQuote> {
+        self.reports.borrow_mut().push(tdx_report.as_ref().to_vec());
+        self.td_quote
+            .clone()
+            .map(TdQuote::from)
+            .ok_or_else(|| io::Error::other("unexpected TD Quote fetch"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Endorsement, EndorsementKind};
+
+    fn cvm_evidence(report_type: CvmReportType) -> CvmEvidence {
+        CvmEvidence {
+            report_type,
+            tee_report: vec![0xAA; 64],
+            runtime_claims: None,
+            runtime_data: Vec::new(),
+            platform_quote: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn legacy_snp_artifacts_compose_without_fetching() {
+        let evidence = cvm_evidence(CvmReportType::SnpVmReport);
+        for data in [vec![0xDD; 128], Vec::new()] {
+            let endorsement = Endorsement {
+                kind: EndorsementKind::Vcek,
+                data,
+                endorsement_response: None,
+            };
+            let TeeReport::Snp(report) = TeeReport::try_from(&evidence).unwrap() else {
+                panic!("expected SNP report");
+            };
+            let proof: TeeProof = SnpProof::new(report, endorsement.vcek_chain().unwrap()).into();
+            let TeeProof::Snp {
+                snp_report,
+                vcek_chain,
+            } = proof
+            else {
+                panic!("expected SNP proof");
+            };
+            assert_eq!(snp_report, evidence.tee_report);
+            assert_eq!(vcek_chain, endorsement.data);
+        }
+    }
+
+    #[test]
+    fn unrelated_endorsement_is_not_a_vcek_chain() {
+        let unrelated = Endorsement {
+            kind: EndorsementKind::TdxMrtd { region: None },
+            data: b"not-a-vcek".to_vec(),
+            endorsement_response: None,
+        };
+        assert!(unrelated.vcek_chain().is_none());
+    }
+
+    #[test]
+    fn legacy_tdx_artifacts_distinguish_report_from_quote() {
+        let mut evidence = cvm_evidence(CvmReportType::TdxVmReport);
+        evidence.platform_quote = vec![0xBB; 256];
+        let TeeReport::Tdx(report) = TeeReport::try_from(&evidence).unwrap() else {
+            panic!("expected TD Report");
+        };
+        assert_eq!(report.as_ref(), evidence.tee_report);
+        let proof: TeeProof = TdxProof::new(evidence.td_quote().unwrap()).into();
+        let TeeProof::Tdx { td_quote } = proof else {
+            panic!("expected TDX proof");
+        };
+        assert_eq!(td_quote, evidence.platform_quote);
+    }
+
+    #[test]
+    fn legacy_quote_is_present_only_for_nonempty_tdx_quotes() {
+        let mut evidence = cvm_evidence(CvmReportType::TdxVmReport);
+        assert!(evidence.td_quote().is_none());
+        evidence.platform_quote = vec![1];
+        evidence.report_type = CvmReportType::SnpVmReport;
+        assert!(evidence.td_quote().is_none());
+    }
+
+    #[test]
+    fn typed_report_rejects_unsupported_report_types() {
+        let evidence = cvm_evidence(CvmReportType::VbsVmReport);
+        assert!(matches!(
+            TeeReport::try_from(&evidence),
+            Err(CvmReportType::VbsVmReport)
+        ));
+    }
 
     // PcrEntry
     #[test]

@@ -23,7 +23,9 @@ pub mod provider;
 
 // Re-export commonly used items at this module level for convenience.
 pub use crate::evidence::{PcrEntry, TeeProof, TpmInfo};
+use crate::evidence::{PlatformDataSource, SnpProof, TdxProof, TeeReport};
 pub use imds::ImdsClient;
+use imds::ImdsPlatformDataSource;
 pub use provider::{
     AttestationProvider, LoopbackProvider, MaaProvider, submit_tee_only, submit_to_provider,
 };
@@ -165,6 +167,23 @@ pub struct IsolationInfo {
     /// TEE evidence, if available.
     #[serde(rename = "Evidence", skip_serializing_if = "Option::is_none")]
     pub evidence: Option<IsolationEvidence>,
+}
+
+impl IsolationInfo {
+    /// Assemble isolation metadata from a resolved proof and verbatim runtime data.
+    pub(crate) fn from_proof(tee_proof: TeeProof, runtime_data: Vec<u8>) -> Self {
+        let vm_type = match &tee_proof {
+            TeeProof::Snp { .. } => IsolationType::SevSnp,
+            TeeProof::Tdx { .. } => IsolationType::Tdx,
+        };
+        Self {
+            vm_type,
+            evidence: Some(IsolationEvidence {
+                tee_proof,
+                runtime_data,
+            }),
+        }
+    }
 }
 
 /// Evidence collected from the TEE for attestation.
@@ -346,53 +365,72 @@ pub struct TeeOnlyRequest {
 ///
 /// Returns `(payload_json_string, report_type)`. The caller is responsible for
 /// submitting this payload to the appropriate MAA platform endpoint.
+/// Missing VCEK chains or TD Quotes are collected from IMDS before encoding.
 pub fn build_tee_only_payload_from_evidence(
     evidence: &crate::client::CvmEvidence,
     endorsement: Option<&crate::client::Endorsement>,
 ) -> io::Result<(String, crate::report::CvmReportType)> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    collect_tee_only_payload(evidence, endorsement, &ImdsPlatformDataSource)
+}
+
+/// [`build_tee_only_payload_from_evidence`] with an explicit [`PlatformDataSource`] for
+/// any platform data the evidence and endorsement do not supply.
+fn collect_tee_only_payload(
+    evidence: &crate::client::CvmEvidence,
+    endorsement: Option<&crate::client::Endorsement>,
+    platform: &impl PlatformDataSource,
+) -> io::Result<(String, crate::report::CvmReportType)> {
     let report_type = evidence.report_type;
-    // The raw runtime-claims bytes, verbatim. MAA re-hashes these and compares
-    // against the TEE report's `report_data`, so they must be the exact bytes
-    // the platform emitted — never a re-serialization of the parsed claims.
-    let runtime_data = evidence.runtime_data.clone();
-    let (evidence_field, evidence_bytes) = match report_type {
-        crate::report::CvmReportType::SnpVmReport => {
-            let vcek_chain = match endorsement {
-                Some(e) if e.kind == crate::client::EndorsementKind::Vcek => e.data.clone(),
-                _ => {
-                    let imds = ImdsClient::new();
-                    imds.get_vcek_chain()?
-                }
+    let report = TeeReport::try_from(evidence).map_err(|report_type| {
+        io::Error::other(format!(
+            "Unsupported report type for tee-only attestation: {report_type:?}"
+        ))
+    })?;
+    let proof = match report {
+        TeeReport::Snp(report) => {
+            let chain = match endorsement.and_then(crate::client::Endorsement::vcek_chain) {
+                Some(chain) => chain,
+                None => platform.vcek_chain()?,
             };
+            SnpProof::new(report, chain).into()
+        }
+        TeeReport::Tdx(report) => {
+            let quote = match evidence.td_quote() {
+                Some(quote) => quote,
+                None => platform.td_quote(&report)?,
+            };
+            TdxProof::new(quote).into()
+        }
+    };
+    Ok((
+        tee_only_payload(proof, &evidence.runtime_data)?,
+        report_type,
+    ))
+}
+
+/// Encode complete artifacts without collecting data or interpreting runtime bytes.
+fn tee_only_payload(proof: TeeProof, runtime_data: &[u8]) -> io::Result<String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let (evidence_field, evidence_bytes) = match proof {
+        TeeProof::Snp {
+            snp_report,
+            vcek_chain,
+        } => {
             let snp_report_json = serde_json::json!({
-                "SnpReport": URL_SAFE_NO_PAD.encode(&evidence.tee_report),
+                "SnpReport": URL_SAFE_NO_PAD.encode(&snp_report),
                 "VcekCertChain": URL_SAFE_NO_PAD.encode(&vcek_chain)
             });
             let snp_bytes = serde_json::to_vec(&snp_report_json)
                 .map_err(|e| io::Error::other(format!("SNP report JSON serialization: {e}")))?;
             ("report".to_string(), snp_bytes)
         }
-        crate::report::CvmReportType::TdxVmReport => {
-            let td_quote = if !evidence.platform_quote.is_empty() {
-                evidence.platform_quote.clone()
-            } else {
-                let imds = ImdsClient::new();
-                imds.get_td_quote(&evidence.tee_report)?
-            };
-            ("quote".to_string(), td_quote)
-        }
-        _ => {
-            return Err(io::Error::other(format!(
-                "Unsupported report type for tee-only attestation: {report_type:?}"
-            )));
-        }
+        TeeProof::Tdx { td_quote } => ("quote".to_string(), td_quote),
     };
     let payload = serde_json::json!({
         evidence_field: URL_SAFE_NO_PAD.encode(evidence_bytes),
-        "runtimeData": {"data": URL_SAFE_NO_PAD.encode(&runtime_data), "dataType": "JSON"}
+        "runtimeData": {"data": URL_SAFE_NO_PAD.encode(runtime_data), "dataType": "JSON"}
     });
-    Ok((payload.to_string(), report_type))
+    Ok(payload.to_string())
 }
 
 /// Gather raw TEE evidence from the TPM. Returns serialized JSON payload
@@ -405,31 +443,26 @@ pub fn build_tee_only_payload(
     tpm: &Tpm,
     user_data: Option<&[u8]>,
 ) -> io::Result<(String, crate::report::CvmReportType)> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let raw = crate::tpm::attestation::get_cvm_report_raw(tpm, user_data)?;
     let (parsed, _claims) = crate::report::CvmAttestationReport::parse_with_runtime_claims(&raw)?;
     let report_type = parsed.runtime_claims_header.report_type;
-    // Verbatim runtime-claims bytes — see the note in
-    // build_tee_only_payload_from_evidence().
+    // MAA hashes these exact bytes; never re-serialize the parsed claims.
     let runtime_data = parsed.get_runtime_claims_raw_bytes(&raw)?;
-    let (evidence_field, evidence_bytes) = match report_type {
+    let platform = ImdsPlatformDataSource;
+    let proof = match report_type {
         crate::report::CvmReportType::SnpVmReport => {
-            let snp_slice = &parsed.tee_report[..crate::report::SNP_VM_REPORT_SIZE];
-            let imds = ImdsClient::new();
-            let vcek_chain = imds.get_vcek_chain()?;
-            let snp_report_json = serde_json::json!({
-                "SnpReport": URL_SAFE_NO_PAD.encode(snp_slice),
-                "VcekCertChain": URL_SAFE_NO_PAD.encode(&vcek_chain)
-            });
-            let snp_bytes = serde_json::to_vec(&snp_report_json)
-                .map_err(|e| io::Error::other(format!("SNP report JSON serialization: {e}")))?;
-            ("report".to_string(), snp_bytes)
+            let report = crate::evidence::SnpReport::new(
+                &parsed.tee_report[..crate::report::SNP_VM_REPORT_SIZE],
+            );
+            let chain = platform.vcek_chain()?;
+            SnpProof::new(report, chain).into()
         }
         crate::report::CvmReportType::TdxVmReport => {
-            let tdx_slice = &parsed.tee_report[..crate::report::TDX_VM_REPORT_SIZE];
-            let imds = ImdsClient::new();
-            let td_quote = imds.get_td_quote(tdx_slice)?;
-            ("quote".to_string(), td_quote)
+            let report = crate::evidence::TdReport::new(
+                &parsed.tee_report[..crate::report::TDX_VM_REPORT_SIZE],
+            );
+            let quote = platform.td_quote(&report)?;
+            TdxProof::new(quote).into()
         }
         _ => {
             return Err(io::Error::other(format!(
@@ -437,11 +470,7 @@ pub fn build_tee_only_payload(
             )));
         }
     };
-    let payload = serde_json::json!({
-        evidence_field: URL_SAFE_NO_PAD.encode(evidence_bytes),
-        "runtimeData": {"data": URL_SAFE_NO_PAD.encode(&runtime_data), "dataType": "JSON"}
-    });
-    Ok((payload.to_string(), report_type))
+    Ok((tee_only_payload(proof, &runtime_data)?, report_type))
 }
 
 /// Perform a TEE-only attestation against a MAA platform endpoint.
@@ -672,14 +701,9 @@ pub fn parse_token(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-#[expect(
-    unsafe_code,
-    clippy::undocumented_unsafe_blocks,
-    clippy::multiple_unsafe_ops_per_block,
-    reason = "injectorpp patching uses its unchecked API; see copilot-instructions §6.2"
-)]
 mod tests {
     use super::*;
+    use crate::evidence::FakePlatformDataSource;
 
     // parse_version_pair
     #[test]
@@ -845,18 +869,16 @@ mod tests {
 
         let snp_report = vec![0xAA; 32];
         let vcek_chain = vec![0xBB; 16];
-        let runtime_data = vec![0xCC; 8];
+        let runtime_data = b"{ \"claims\": [1, 2] }\n".to_vec();
 
-        let info = IsolationInfo {
-            vm_type: IsolationType::SevSnp,
-            evidence: Some(IsolationEvidence {
-                tee_proof: TeeProof::Snp {
-                    snp_report: snp_report.clone(),
-                    vcek_chain: vcek_chain.clone(),
-                },
-                runtime_data: runtime_data.clone(),
-            }),
-        };
+        let info = IsolationInfo::from_proof(
+            SnpProof::new(
+                crate::evidence::SnpReport::new(&snp_report),
+                vcek_chain.clone().into(),
+            )
+            .into(),
+            runtime_data.clone(),
+        );
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("\"Type\":\"SevSnp\""));
         assert!(json.contains("\"RunTimeData\":"));
@@ -893,17 +915,12 @@ mod tests {
         use base64::engine::general_purpose::STANDARD;
 
         let td_quote = vec![0xDD; 64];
-        let runtime_data = vec![0xEE; 16];
+        let runtime_data = b"{ \"claims\": [1, 2] }\n".to_vec();
 
-        let info = IsolationInfo {
-            vm_type: IsolationType::Tdx,
-            evidence: Some(IsolationEvidence {
-                tee_proof: TeeProof::Tdx {
-                    td_quote: td_quote.clone(),
-                },
-                runtime_data: runtime_data.clone(),
-            }),
-        };
+        let info = IsolationInfo::from_proof(
+            TdxProof::new(td_quote.clone().into()).into(),
+            runtime_data.clone(),
+        );
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("\"Type\":\"Tdx\""));
 
@@ -1560,7 +1577,8 @@ mod tests {
             runtime_data: vec![],
             platform_quote: td_quote.clone(),
         };
-        let (payload, report_type) = build_tee_only_payload_from_evidence(&evidence, None).unwrap();
+        let (payload, report_type) =
+            collect_tee_only_payload(&evidence, None, &FakePlatformDataSource::default()).unwrap();
         assert_eq!(report_type, CvmReportType::TdxVmReport);
         let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
         // TDX evidence uses "quote" field
@@ -1590,7 +1608,8 @@ mod tests {
             runtime_data: claims.clone(),
             platform_quote: vec![0xAA; 100],
         };
-        let (payload, _) = build_tee_only_payload_from_evidence(&evidence, None).unwrap();
+        let (payload, _) =
+            collect_tee_only_payload(&evidence, None, &FakePlatformDataSource::default()).unwrap();
         let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
         let rd = v["runtimeData"]["data"].as_str().unwrap();
         assert!(!rd.is_empty(), "runtimeData must not be empty");
@@ -1613,21 +1632,10 @@ mod tests {
             runtime_data: vec![],
             platform_quote: vec![0xAA; 100],
         };
-        let (payload, _) = build_tee_only_payload_from_evidence(&evidence, None).unwrap();
+        let (payload, _) =
+            collect_tee_only_payload(&evidence, None, &FakePlatformDataSource::default()).unwrap();
         let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(v["runtimeData"]["data"], "");
-    }
-
-    // -----------------------------------------------------------------------
-    // build_tee_only_payload_from_evidence — injectorpp-mocked auto-fetch
-    // -----------------------------------------------------------------------
-
-    fn fake_get_vcek_chain_for_payload(_self: &ImdsClient) -> io::Result<Vec<u8>> {
-        Ok(b"mocked-vcek-chain-for-payload".to_vec())
-    }
-
-    fn fake_get_td_quote_for_payload(_self: &ImdsClient, _report: &[u8]) -> io::Result<Vec<u8>> {
-        Ok(vec![0xCC; 128])
     }
 
     #[test]
@@ -1647,8 +1655,12 @@ mod tests {
             data: b"provided-vcek-chain".to_vec(),
             endorsement_response: None,
         };
-        let (payload, report_type) =
-            build_tee_only_payload_from_evidence(&evidence, Some(&endorsement)).unwrap();
+        let (payload, report_type) = collect_tee_only_payload(
+            &evidence,
+            Some(&endorsement),
+            &FakePlatformDataSource::default(),
+        )
+        .unwrap();
         assert_eq!(report_type, CvmReportType::SnpVmReport);
         let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert!(v.get("report").is_some());
@@ -1668,23 +1680,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "injectorpp patches machine code, which Miri cannot interpret"
-    )]
-    fn build_tee_only_payload_snp_auto_fetch_vcek() {
+    fn build_tee_only_payload_snp_fetches_vcek_from_platform() {
         use crate::client::CvmEvidence;
         use crate::report::CvmReportType;
-        use injectorpp::interface::injector::*;
-        let mut injector = InjectorPP::new();
-        unsafe {
-            injector
-                .when_called_unchecked(injectorpp::func_unchecked!(ImdsClient::get_vcek_chain))
-                .will_execute_raw_unchecked(injectorpp::func_unchecked!(
-                    fake_get_vcek_chain_for_payload
-                ));
-        }
-
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let evidence = CvmEvidence {
             report_type: CvmReportType::SnpVmReport,
             tee_report: vec![0xAA; crate::report::SNP_VM_REPORT_SIZE],
@@ -1692,45 +1691,138 @@ mod tests {
             runtime_data: vec![],
             platform_quote: vec![],
         };
-        // No endorsement → triggers auto-fetch
-        let (payload, report_type) = build_tee_only_payload_from_evidence(&evidence, None).unwrap();
+        let platform = FakePlatformDataSource {
+            vcek_chain: Some(b"fetched-vcek-chain".to_vec()),
+            ..FakePlatformDataSource::default()
+        };
+        let (payload, report_type) = collect_tee_only_payload(&evidence, None, &platform).unwrap();
+        assert_eq!(platform.vcek_calls.get(), 1);
+        assert!(platform.reports.borrow().is_empty());
         assert_eq!(report_type, CvmReportType::SnpVmReport);
         let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert!(v.get("report").is_some());
+        let report_bytes = URL_SAFE_NO_PAD
+            .decode(v["report"].as_str().unwrap())
+            .unwrap();
+        let inner: serde_json::Value = serde_json::from_slice(&report_bytes).unwrap();
+        let vcek_decoded = URL_SAFE_NO_PAD
+            .decode(inner["VcekCertChain"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(vcek_decoded, b"fetched-vcek-chain");
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "injectorpp patches machine code, which Miri cannot interpret"
-    )]
-    fn build_tee_only_payload_tdx_auto_fetch_td_quote() {
+    fn build_tee_only_payload_tdx_fetches_td_quote_from_platform() {
         use crate::client::CvmEvidence;
         use crate::report::CvmReportType;
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use injectorpp::interface::injector::*;
-        let mut injector = InjectorPP::new();
-        unsafe {
-            injector
-                .when_called_unchecked(injectorpp::func_unchecked!(ImdsClient::get_td_quote))
-                .will_execute_raw_unchecked(injectorpp::func_unchecked!(
-                    fake_get_td_quote_for_payload
-                ));
-        }
-
         let evidence = CvmEvidence {
             report_type: CvmReportType::TdxVmReport,
             tee_report: vec![0xBB; crate::report::TDX_VM_REPORT_SIZE],
             runtime_claims: None,
             runtime_data: vec![],
-            platform_quote: vec![], // empty → triggers auto-fetch
+            platform_quote: vec![],
         };
-        let (payload, report_type) = build_tee_only_payload_from_evidence(&evidence, None).unwrap();
+        let platform = FakePlatformDataSource {
+            td_quote: Some(vec![0xCC; 128]),
+            ..FakePlatformDataSource::default()
+        };
+        let (payload, report_type) = collect_tee_only_payload(&evidence, None, &platform).unwrap();
+        assert_eq!(platform.reports.into_inner(), [evidence.tee_report]);
+        assert_eq!(platform.vcek_calls.get(), 0);
         assert_eq!(report_type, CvmReportType::TdxVmReport);
         let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert!(v.get("quote").is_some());
-        let quote_b64 = v["quote"].as_str().unwrap();
-        let decoded = URL_SAFE_NO_PAD.decode(quote_b64).unwrap();
+        let decoded = URL_SAFE_NO_PAD
+            .decode(v["quote"].as_str().unwrap())
+            .unwrap();
         assert_eq!(decoded, vec![0xCC; 128]);
+    }
+
+    #[test]
+    fn collect_tee_only_payload_distinguishes_empty_vcek_from_unrelated_endorsement() {
+        use crate::client::{CvmEvidence, Endorsement, EndorsementKind};
+        use crate::report::CvmReportType;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let evidence = CvmEvidence {
+            report_type: CvmReportType::SnpVmReport,
+            tee_report: vec![1, 2, 3],
+            runtime_claims: None,
+            runtime_data: Vec::new(),
+            platform_quote: vec![9], // An SNP path must not use a TD Quote.
+        };
+        for (kind, expected_chain, expected_calls) in [
+            (EndorsementKind::Vcek, b"".as_slice(), 0),
+            (
+                EndorsementKind::TdxMrtd { region: None },
+                b"fetched".as_slice(),
+                1,
+            ),
+        ] {
+            let endorsement = Endorsement {
+                kind,
+                data: Vec::new(),
+                endorsement_response: None,
+            };
+            let platform = FakePlatformDataSource {
+                vcek_chain: Some(b"fetched".to_vec()),
+                ..FakePlatformDataSource::default()
+            };
+            let (payload, _) =
+                collect_tee_only_payload(&evidence, Some(&endorsement), &platform).unwrap();
+            let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            let report = URL_SAFE_NO_PAD
+                .decode(payload["report"].as_str().unwrap())
+                .unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&report).unwrap();
+            assert_eq!(
+                URL_SAFE_NO_PAD
+                    .decode(report["VcekCertChain"].as_str().unwrap())
+                    .unwrap(),
+                expected_chain
+            );
+            assert_eq!(platform.vcek_calls.get(), expected_calls);
+            assert!(platform.reports.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn collect_tee_only_payload_preserves_fetch_errors_and_unsupported_types() {
+        use crate::client::CvmEvidence;
+        use crate::report::CvmReportType;
+
+        for (report_type, message, vcek_calls, quote_calls) in [
+            (
+                CvmReportType::SnpVmReport,
+                "unexpected VCEK chain fetch",
+                1,
+                0,
+            ),
+            (
+                CvmReportType::TdxVmReport,
+                "unexpected TD Quote fetch",
+                0,
+                1,
+            ),
+            (
+                CvmReportType::VbsVmReport,
+                "Unsupported report type for tee-only attestation: VbsVmReport",
+                0,
+                0,
+            ),
+        ] {
+            let evidence = CvmEvidence {
+                report_type,
+                tee_report: vec![1, 2, 3],
+                runtime_claims: None,
+                runtime_data: Vec::new(),
+                platform_quote: Vec::new(),
+            };
+            let platform = FakePlatformDataSource::default();
+            let error = collect_tee_only_payload(&evidence, None, &platform).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(error.to_string(), message);
+            assert_eq!(platform.vcek_calls.get(), vcek_calls);
+            assert_eq!(platform.reports.borrow().len(), quote_calls);
+        }
     }
 }

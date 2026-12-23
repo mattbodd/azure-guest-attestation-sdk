@@ -30,20 +30,18 @@
 
 use crate::error::SdkError;
 pub use crate::evidence::{CvmEvidence, DeviceEvidence};
-use crate::evidence::{PcrEntry, TpmInfo};
+use crate::evidence::{
+    PcrEntry, PlatformDataSource, SnpProof, TdxProof, TeeReport, TpmInfo, VcekChain,
+};
+use crate::guest_attest::imds::ImdsPlatformDataSource;
 use crate::guest_attest::{
-    self, GuestAttestationParameters, IsolationEvidence, IsolationInfo, IsolationType, MaaProvider,
-    OsInfo, TeeProof,
+    self, GuestAttestationParameters, IsolationInfo, IsolationType, MaaProvider, OsInfo,
 };
 use crate::report::{self, CvmAttestationReport, CvmReportType};
 use crate::tpm::attestation;
 use crate::tpm::commands::TpmCommandExt;
 use crate::tpm::device::Tpm;
 use crate::tpm::types::TpmtRsaDecryptScheme;
-
-// ---------------------------------------------------------------------------
-// Public types
-// ---------------------------------------------------------------------------
 
 /// Which attestation provider to use.
 ///
@@ -56,12 +54,12 @@ pub enum Provider {
         /// MAA endpoint URL.
         ///
         /// Can be a bare base URL (e.g. `https://sharedeus.eus.attest.azure.net`)
-        /// — the SDK will append the appropriate API path and version
+        /// - the SDK will append the appropriate API path and version
         /// automatically.  Fully-qualified URLs (containing `/attest/`) are
         /// used as-is.
         endpoint: String,
     },
-    /// Loopback provider for testing — echoes the request back as a JSON token.
+    /// Loopback provider for testing - echoes the request back as a JSON token.
     Loopback,
 }
 
@@ -188,6 +186,13 @@ pub struct Endorsement {
     /// (includes MRTD, content-type, and helpers like
     /// [`payload_json()`](crate::endorsement::EndorsementResponse::payload_json)).
     pub endorsement_response: Option<crate::endorsement::EndorsementResponse>,
+}
+
+impl Endorsement {
+    /// Copy the VCEK chain from this legacy container, preserving explicit empty data.
+    pub(crate) fn vcek_chain(&self) -> Option<VcekChain> {
+        (self.kind == EndorsementKind::Vcek).then(|| VcekChain::from(self.data.clone()))
+    }
 }
 
 /// Result of a successful attestation.
@@ -431,6 +436,9 @@ impl AttestationClient {
     /// This is a lower-level API for callers who want to collect evidence and
     /// endorsements separately, then assemble the final JSON request body.
     ///
+    /// Detects the guest OS and collects TCG logs. Missing VCEK chains or TD Quotes
+    /// are fetched from IMDS; supplied artifacts are reused.
+    ///
     /// Most callers should use [`attest_guest`](Self::attest_guest) instead.
     pub fn create_attestation_report(
         &self,
@@ -445,7 +453,37 @@ impl AttestationClient {
             .and_then(|o| o.client_payload.as_deref())
             .unwrap_or("");
 
-        let isolation = build_isolation_info(cvm_evidence, endorsement)?;
+        let isolation = match cvm_evidence {
+            Some(evidence) => {
+                let report = TeeReport::try_from(evidence).map_err(|report_type| {
+                    SdkError::Parse(format!(
+                        "Unsupported report type for attestation: {report_type:?}"
+                    ))
+                })?;
+                let platform = ImdsPlatformDataSource;
+                let proof = match report {
+                    TeeReport::Snp(report) => {
+                        let chain = match endorsement.and_then(Endorsement::vcek_chain) {
+                            Some(chain) => chain,
+                            None => platform.vcek_chain()?,
+                        };
+                        SnpProof::new(report, chain).into()
+                    }
+                    TeeReport::Tdx(report) => {
+                        let quote = match evidence.td_quote() {
+                            Some(quote) => quote,
+                            None => platform.td_quote(&report)?,
+                        };
+                        TdxProof::new(quote).into()
+                    }
+                };
+                IsolationInfo::from_proof(proof, evidence.runtime_data.clone())
+            }
+            None => IsolationInfo {
+                vm_type: IsolationType::TrustedLaunch,
+                evidence: None,
+            },
+        };
 
         let params = GuestAttestationParameters {
             protocol_version: "2.0".into(),
@@ -716,76 +754,9 @@ fn make_provider(provider: &Provider) -> Box<dyn guest_attest::AttestationProvid
     }
 }
 
-/// Build the `IsolationInfo` from CVM evidence and optional endorsement.
-///
-/// When `evidence` is `None` (TrustedLaunch VMs) the result carries
-/// [`IsolationType::TrustedLaunch`] with no TEE evidence.
-fn build_isolation_info(
-    evidence: Option<&CvmEvidence>,
-    endorsement: Option<&Endorsement>,
-) -> crate::error::Result<IsolationInfo> {
-    let evidence = match evidence {
-        Some(ev) => ev,
-        None => {
-            return Ok(IsolationInfo {
-                vm_type: IsolationType::TrustedLaunch,
-                evidence: None,
-            });
-        }
-    };
-    match evidence.report_type {
-        CvmReportType::SnpVmReport => {
-            let vcek_chain = match endorsement {
-                Some(e) if e.kind == EndorsementKind::Vcek => e.data.clone(),
-                _ => {
-                    // Auto-fetch if not provided
-                    let imds = guest_attest::ImdsClient::new();
-                    imds.get_vcek_chain()?
-                }
-            };
-            Ok(IsolationInfo {
-                vm_type: IsolationType::SevSnp,
-                evidence: Some(IsolationEvidence {
-                    tee_proof: TeeProof::Snp {
-                        snp_report: evidence.tee_report.clone(),
-                        vcek_chain,
-                    },
-                    runtime_data: evidence.runtime_data.clone(),
-                }),
-            })
-        }
-        CvmReportType::TdxVmReport => {
-            let td_quote = if !evidence.platform_quote.is_empty() {
-                evidence.platform_quote.clone()
-            } else {
-                // Auto-fetch TD quote
-                let imds = guest_attest::ImdsClient::new();
-                imds.get_td_quote(&evidence.tee_report)?
-            };
-            Ok(IsolationInfo {
-                vm_type: IsolationType::Tdx,
-                evidence: Some(IsolationEvidence {
-                    tee_proof: TeeProof::Tdx { td_quote },
-                    runtime_data: evidence.runtime_data.clone(),
-                }),
-            })
-        }
-        report_type => Err(SdkError::Parse(format!(
-            "Unsupported report type for attestation: {report_type:?}"
-        ))),
-    }
-}
-
 #[cfg(test)]
-#[expect(
-    unsafe_code,
-    clippy::undocumented_unsafe_blocks,
-    clippy::multiple_unsafe_ops_per_block,
-    reason = "injectorpp patching uses its unchecked API; see copilot-instructions §6.2"
-)]
 mod tests {
     use super::*;
-    use std::io;
 
     #[test]
     fn provider_maa_shorthand() {
@@ -892,165 +863,6 @@ mod tests {
         let s = format!("{r:?}");
         assert!(s.contains("tok"));
         assert!(s.contains("[0, 1, 7]"));
-    }
-
-    // -----------------------------------------------------------------------
-    // build_isolation_info
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn build_isolation_info_no_evidence_gives_trusted_launch() {
-        let info = build_isolation_info(None, None).unwrap();
-        assert!(matches!(info.vm_type, IsolationType::TrustedLaunch));
-        assert!(info.evidence.is_none());
-    }
-
-    #[test]
-    fn build_isolation_info_snp_with_endorsement() {
-        let evidence = CvmEvidence {
-            report_type: CvmReportType::SnpVmReport,
-            tee_report: vec![0xAA; report::SNP_VM_REPORT_SIZE],
-            runtime_claims: None,
-            runtime_data: vec![0xCC; 64],
-            platform_quote: vec![],
-        };
-        let endorsement = Endorsement {
-            kind: EndorsementKind::Vcek,
-            data: vec![0xDD; 128],
-            endorsement_response: None,
-        };
-        let info = build_isolation_info(Some(&evidence), Some(&endorsement)).unwrap();
-        assert!(matches!(info.vm_type, IsolationType::SevSnp));
-        let ev = info.evidence.unwrap();
-        match &ev.tee_proof {
-            TeeProof::Snp {
-                snp_report,
-                vcek_chain,
-            } => {
-                assert_eq!(snp_report, &evidence.tee_report);
-                assert_eq!(vcek_chain, &endorsement.data);
-            }
-            _ => panic!("expected Snp proof"),
-        }
-        assert_eq!(ev.runtime_data, vec![0xCC; 64]);
-    }
-
-    #[test]
-    fn build_isolation_info_tdx_with_platform_quote() {
-        let td_quote = vec![0xBB; 256];
-        let evidence = CvmEvidence {
-            report_type: CvmReportType::TdxVmReport,
-            tee_report: vec![0xAA; report::TDX_VM_REPORT_SIZE],
-            runtime_claims: None,
-            runtime_data: vec![0xEE; 32],
-            platform_quote: td_quote.clone(),
-        };
-        let info = build_isolation_info(Some(&evidence), None).unwrap();
-        assert!(matches!(info.vm_type, IsolationType::Tdx));
-        let ev = info.evidence.unwrap();
-        match &ev.tee_proof {
-            TeeProof::Tdx { td_quote: q } => {
-                assert_eq!(q, &td_quote);
-            }
-            _ => panic!("expected Tdx proof"),
-        }
-    }
-
-    #[test]
-    fn build_isolation_info_unsupported_report_type_returns_error() {
-        let evidence = CvmEvidence {
-            report_type: CvmReportType::VbsVmReport,
-            tee_report: vec![],
-            runtime_claims: None,
-            runtime_data: vec![],
-            platform_quote: vec![],
-        };
-        let err = build_isolation_info(Some(&evidence), None).unwrap_err();
-        assert!(
-            err.to_string().contains("Unsupported"),
-            "expected unsupported error: {err}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // build_isolation_info — auto-fetch paths (injectorpp mocked)
-    // -----------------------------------------------------------------------
-
-    fn fake_get_vcek_chain(_self: &guest_attest::ImdsClient) -> io::Result<Vec<u8>> {
-        Ok(b"mocked-vcek-chain-data".to_vec())
-    }
-
-    fn fake_get_td_quote(_self: &guest_attest::ImdsClient, _report: &[u8]) -> io::Result<Vec<u8>> {
-        Ok(vec![0xDD; 256])
-    }
-
-    #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "injectorpp patches machine code, which Miri cannot interpret"
-    )]
-    fn build_isolation_info_snp_auto_fetch_vcek() {
-        use injectorpp::interface::injector::*;
-        let mut injector = InjectorPP::new();
-        unsafe {
-            injector
-                .when_called_unchecked(injectorpp::func_unchecked!(
-                    guest_attest::ImdsClient::get_vcek_chain
-                ))
-                .will_execute_raw_unchecked(injectorpp::func_unchecked!(fake_get_vcek_chain));
-        }
-
-        let evidence = CvmEvidence {
-            report_type: CvmReportType::SnpVmReport,
-            tee_report: vec![0xAA; report::SNP_VM_REPORT_SIZE],
-            runtime_claims: None,
-            runtime_data: vec![0xCC; 64],
-            platform_quote: vec![],
-        };
-        // No endorsement → triggers IMDS auto-fetch for VCEK chain
-        let info = build_isolation_info(Some(&evidence), None).unwrap();
-        assert!(matches!(info.vm_type, IsolationType::SevSnp));
-        let ev = info.evidence.unwrap();
-        match &ev.tee_proof {
-            TeeProof::Snp { vcek_chain, .. } => {
-                assert_eq!(vcek_chain, b"mocked-vcek-chain-data");
-            }
-            _ => panic!("expected Snp proof"),
-        }
-    }
-
-    #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "injectorpp patches machine code, which Miri cannot interpret"
-    )]
-    fn build_isolation_info_tdx_auto_fetch_td_quote() {
-        use injectorpp::interface::injector::*;
-        let mut injector = InjectorPP::new();
-        unsafe {
-            injector
-                .when_called_unchecked(injectorpp::func_unchecked!(
-                    guest_attest::ImdsClient::get_td_quote
-                ))
-                .will_execute_raw_unchecked(injectorpp::func_unchecked!(fake_get_td_quote));
-        }
-
-        let evidence = CvmEvidence {
-            report_type: CvmReportType::TdxVmReport,
-            tee_report: vec![0xAA; report::TDX_VM_REPORT_SIZE],
-            runtime_claims: None,
-            runtime_data: vec![0xEE; 32],
-            platform_quote: vec![], // empty → triggers auto-fetch
-        };
-        let info = build_isolation_info(Some(&evidence), None).unwrap();
-        assert!(matches!(info.vm_type, IsolationType::Tdx));
-        let ev = info.evidence.unwrap();
-        match &ev.tee_proof {
-            TeeProof::Tdx { td_quote } => {
-                assert_eq!(td_quote, &vec![0xDD; 256]);
-            }
-            _ => panic!("expected Tdx proof"),
-        }
     }
 
     // -----------------------------------------------------------------------
