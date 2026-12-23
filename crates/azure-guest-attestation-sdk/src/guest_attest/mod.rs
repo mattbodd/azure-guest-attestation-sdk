@@ -24,17 +24,18 @@ pub mod provider;
 // Re-export commonly used items at this module level for convenience.
 pub use crate::evidence::{PcrEntry, TeeProof, TpmInfo};
 use crate::evidence::{PlatformDataSource, TeeProofInput};
+pub use crate::maa::request::{
+    GuestAttestationParameters, IsolationEvidence, IsolationInfo, IsolationType, TeeOnlyRequest,
+};
 pub use imds::ImdsClient;
 use imds::ImdsPlatformDataSource;
 pub use provider::{
     AttestationProvider, LoopbackProvider, MaaProvider, submit_tee_only, submit_to_provider,
 };
 
-use crate::evidence::as_b64;
+use crate::maa::request::encode_tee_only_payload;
 use base64::Engine;
-use serde::ser::SerializeMap;
-use serde::ser::SerializeStruct;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::time::Instant;
 
@@ -143,176 +144,6 @@ fn parse_version_pair(v: &str) -> (u32, u32) {
     (maj, min)
 }
 
-// ---------------------------------------------------------------------------
-// Isolation / TEE types
-// ---------------------------------------------------------------------------
-
-/// VM isolation type for attestation.
-#[derive(Debug, Clone, Serialize)]
-pub enum IsolationType {
-    /// AMD SEV-SNP isolation.
-    SevSnp,
-    /// Intel TDX isolation.
-    Tdx,
-    /// Trusted Launch (no hardware TEE).
-    TrustedLaunch,
-}
-
-/// Isolation metadata included in attestation requests.
-#[derive(Debug, Clone, Serialize)]
-pub struct IsolationInfo {
-    /// The VM isolation type.
-    #[serde(rename = "Type")]
-    pub vm_type: IsolationType,
-    /// TEE evidence, if available.
-    #[serde(rename = "Evidence", skip_serializing_if = "Option::is_none")]
-    pub evidence: Option<IsolationEvidence>,
-}
-
-/// Evidence collected from the TEE for attestation.
-#[derive(Debug, Clone)]
-pub struct IsolationEvidence {
-    /// The TEE proof (SNP report + VCEK chain, or TDX quote).
-    pub tee_proof: TeeProof,
-    /// Runtime data accompanying the proof.
-    pub runtime_data: Vec<u8>,
-}
-
-impl Serialize for IsolationEvidence {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-        let mut state = serializer.serialize_struct("IsolationEvidence", 2)?;
-
-        // The encoding varies by TEE type to match the MAA service expectations:
-        //   SNP → base64url (no padding) for Proof and RunTimeData
-        //   TDX → standard base64 for Proof and RunTimeData
-        match &self.tee_proof {
-            TeeProof::Snp {
-                snp_report,
-                vcek_chain,
-            } => {
-                // SNP Proof is a base64url-encoded JSON string containing
-                // base64url-encoded SnpReport and VcekCertChain.
-                let inner_json = serde_json::json!({
-                    "SnpReport": URL_SAFE_NO_PAD.encode(snp_report),
-                    "VcekCertChain": URL_SAFE_NO_PAD.encode(vcek_chain),
-                });
-                let inner_bytes = inner_json.to_string().into_bytes();
-                let proof_str = URL_SAFE_NO_PAD.encode(&inner_bytes);
-                state.serialize_field("Proof", &proof_str)?;
-                state
-                    .serialize_field("RunTimeData", &URL_SAFE_NO_PAD.encode(&self.runtime_data))?;
-            }
-            TeeProof::Tdx { td_quote } => {
-                state.serialize_field("Proof", &STANDARD.encode(td_quote))?;
-                state.serialize_field("RunTimeData", &STANDARD.encode(&self.runtime_data))?;
-            }
-        }
-        state.end()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Serde helpers
-// ---------------------------------------------------------------------------
-
-fn str_as_b64<S>(str: &str, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    let s = base64::engine::general_purpose::STANDARD.encode(str.as_bytes());
-    serializer.serialize_str(&s)
-}
-
-/// Client payload stored as raw JSON string (object). At serialization we
-/// parse and base64 encode each value.
-fn client_payload_b64<S>(raw: &str, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    if raw.trim().is_empty() {
-        let map = serializer.serialize_map(Some(0))?;
-        return map.end();
-    }
-    let v: serde_json::Value = match serde_json::from_str(raw) {
-        Ok(val) => val,
-        Err(_) => serde_json::Value::Object(serde_json::Map::new()),
-    };
-    if !v.is_object() {
-        let map = serializer.serialize_map(Some(0))?;
-        return map.end();
-    }
-    // SAFETY: v.is_object() was checked above, so as_object() is infallible.
-    let obj = match v.as_object() {
-        Some(o) => o,
-        None => {
-            let map = serializer.serialize_map(Some(0))?;
-            return map.end();
-        }
-    };
-    let mut m = serializer.serialize_map(Some(obj.len()))?;
-    for (k, v) in obj.iter() {
-        let val_str = if v.is_string() {
-            v.as_str().unwrap_or_default().to_string()
-        } else {
-            v.to_string()
-        };
-        let enc = base64::engine::general_purpose::STANDARD.encode(val_str.as_bytes());
-        m.serialize_entry(k, &enc)?;
-    }
-    m.end()
-}
-
-// ---------------------------------------------------------------------------
-// TPM / attestation parameter types
-// ---------------------------------------------------------------------------
-
-/// Full guest attestation request payload sent to the attestation provider.
-#[derive(Debug, Clone, Serialize)]
-pub struct GuestAttestationParameters {
-    /// Protocol version string.
-    #[serde(rename = "AttestationProtocolVersion")]
-    pub protocol_version: String,
-    /// OS type (base64-encoded in wire format).
-    #[serde(rename = "OSType", serialize_with = "str_as_b64")]
-    pub os_type: String,
-    /// OS distribution name (base64-encoded in wire format).
-    #[serde(rename = "OSDistro", serialize_with = "str_as_b64")]
-    pub os_distro: String,
-    /// OS major version number.
-    #[serde(rename = "OSVersionMajor")]
-    pub os_version_major: u32,
-    /// OS minor version number.
-    #[serde(rename = "OSVersionMinor")]
-    pub os_version_minor: u32,
-    /// OS build string (base64-encoded in wire format).
-    #[serde(rename = "OSBuild", serialize_with = "str_as_b64")]
-    pub os_build: String,
-    /// TCG event log bytes.
-    #[serde(rename = "TcgLogs", serialize_with = "as_b64")]
-    pub tcg_logs: Vec<u8>,
-    /// Client-supplied JSON payload (values are individually base64-encoded).
-    #[serde(rename = "ClientPayload", serialize_with = "client_payload_b64")]
-    pub client_payload: String,
-    /// TPM artifacts (quote, certs, keys).
-    #[serde(rename = "TpmInfo")]
-    pub tpm_info: TpmInfo,
-    /// Isolation and TEE evidence.
-    #[serde(rename = "IsolationInfo")]
-    pub isolation: IsolationInfo,
-}
-
-impl GuestAttestationParameters {
-    /// Serialize the parameters to a JSON string.
-    pub fn to_json_string(&self) -> io::Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| io::Error::other(format!("attestation params serialization: {e}")))
-    }
-}
-
 /// Result of a CVM guest attestation request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttestCvmResult {
@@ -324,19 +155,6 @@ pub struct AttestCvmResult {
     pub token_b64url: Option<String>,
     /// PCR indices used in the attestation.
     pub pcrs: Vec<u32>,
-}
-
-/// Lightweight TEE-only evidence structure (no TPM / PCR data) for platform attestation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TeeOnlyRequest {
-    /// Either 'quote' (TDX) or 'report' (SNP)
-    pub evidence_field: String,
-    /// Base64url (no padding) encoded evidence body (TD quote or JSON-wrapped SNP report+VCEK)
-    pub evidence_b64: String,
-    /// Base64url (no padding) encoded runtime data (currently empty or future use)
-    pub runtime_b64: String,
-    /// Original report type
-    pub report_type: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -362,38 +180,19 @@ fn tee_only_payload_from_evidence(
     endorsement: Option<&crate::client::Endorsement>,
     platform: &impl PlatformDataSource,
 ) -> io::Result<(String, crate::report::CvmReportType)> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let report_type = evidence.report_type;
-    // The raw runtime-claims bytes, verbatim. MAA re-hashes these and compares
-    // against the TEE report's `report_data`, so they must be the exact bytes
-    // the platform emitted — never a re-serialization of the parsed claims.
-    let runtime_data = evidence.runtime_data.clone();
     let source = TeeProofInput::from_evidence(evidence, endorsement).map_err(|report_type| {
         io::Error::other(format!(
             "Unsupported report type for tee-only attestation: {report_type:?}"
         ))
     })?;
     let proof = source.resolve(platform)?;
-    let (evidence_field, evidence_bytes) = match proof {
-        TeeProof::Snp {
-            snp_report,
-            vcek_chain,
-        } => {
-            let snp_report_json = serde_json::json!({
-                "SnpReport": URL_SAFE_NO_PAD.encode(&snp_report),
-                "VcekCertChain": URL_SAFE_NO_PAD.encode(&vcek_chain)
-            });
-            let snp_bytes = serde_json::to_vec(&snp_report_json)
-                .map_err(|e| io::Error::other(format!("SNP report JSON serialization: {e}")))?;
-            ("report".to_string(), snp_bytes)
-        }
-        TeeProof::Tdx { td_quote } => ("quote".to_string(), td_quote),
-    };
-    let payload = serde_json::json!({
-        evidence_field: URL_SAFE_NO_PAD.encode(evidence_bytes),
-        "runtimeData": {"data": URL_SAFE_NO_PAD.encode(&runtime_data), "dataType": "JSON"}
-    });
-    Ok((payload.to_string(), report_type))
+    // The raw runtime-claims bytes, verbatim. MAA re-hashes these and compares
+    // against the TEE report's `report_data`, so they must be the exact bytes
+    // the platform emitted — never a re-serialization of the parsed claims.
+    Ok((
+        encode_tee_only_payload(&proof, &evidence.runtime_data),
+        evidence.report_type,
+    ))
 }
 
 /// Gather raw TEE evidence from the TPM. Returns serialized JSON payload
@@ -406,43 +205,29 @@ pub fn build_tee_only_payload(
     tpm: &Tpm,
     user_data: Option<&[u8]>,
 ) -> io::Result<(String, crate::report::CvmReportType)> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let raw = crate::tpm::attestation::get_cvm_report_raw(tpm, user_data)?;
     let (parsed, _claims) = crate::report::CvmAttestationReport::parse_with_runtime_claims(&raw)?;
     let report_type = parsed.runtime_claims_header.report_type;
     // Verbatim runtime-claims bytes — see the note in
     // build_tee_only_payload_from_evidence().
     let runtime_data = parsed.get_runtime_claims_raw_bytes(&raw)?;
-    let (evidence_field, evidence_bytes) = match report_type {
-        crate::report::CvmReportType::SnpVmReport => {
-            let snp_slice = &parsed.tee_report[..crate::report::SNP_VM_REPORT_SIZE];
-            let imds = ImdsClient::new();
-            let vcek_chain = imds.get_vcek_chain()?;
-            let snp_report_json = serde_json::json!({
-                "SnpReport": URL_SAFE_NO_PAD.encode(snp_slice),
-                "VcekCertChain": URL_SAFE_NO_PAD.encode(&vcek_chain)
-            });
-            let snp_bytes = serde_json::to_vec(&snp_report_json)
-                .map_err(|e| io::Error::other(format!("SNP report JSON serialization: {e}")))?;
-            ("report".to_string(), snp_bytes)
-        }
-        crate::report::CvmReportType::TdxVmReport => {
-            let tdx_slice = &parsed.tee_report[..crate::report::TDX_VM_REPORT_SIZE];
-            let imds = ImdsClient::new();
-            let td_quote = imds.get_td_quote(tdx_slice)?;
-            ("quote".to_string(), td_quote)
-        }
+    let source = match report_type {
+        crate::report::CvmReportType::SnpVmReport => TeeProofInput::Snp {
+            report: &parsed.tee_report[..crate::report::SNP_VM_REPORT_SIZE],
+            endorsement: None,
+        },
+        crate::report::CvmReportType::TdxVmReport => TeeProofInput::Tdx {
+            report: &parsed.tee_report[..crate::report::TDX_VM_REPORT_SIZE],
+            platform_quote: &[],
+        },
         _ => {
             return Err(io::Error::other(format!(
                 "Unsupported report type for tee-only attestation: {report_type:?}"
             )));
         }
     };
-    let payload = serde_json::json!({
-        evidence_field: URL_SAFE_NO_PAD.encode(evidence_bytes),
-        "runtimeData": {"data": URL_SAFE_NO_PAD.encode(&runtime_data), "dataType": "JSON"}
-    });
-    Ok((payload.to_string(), report_type))
+    let proof = source.resolve(&ImdsPlatformDataSource)?;
+    Ok((encode_tee_only_payload(&proof, &runtime_data), report_type))
 }
 
 /// Perform a TEE-only attestation against a MAA platform endpoint.
@@ -1719,5 +1504,53 @@ mod tests {
             .decode(v["quote"].as_str().unwrap())
             .unwrap();
         assert_eq!(decoded, vec![0xCC; 128]);
+    }
+
+    #[test]
+    fn tee_only_payload_snp_wire_format_is_stable() {
+        use crate::client::{CvmEvidence, Endorsement, EndorsementKind};
+        use crate::report::CvmReportType;
+        let evidence = CvmEvidence {
+            report_type: CvmReportType::SnpVmReport,
+            tee_report: vec![0xFB, 0xFF],
+            runtime_claims: None,
+            runtime_data: vec![0xFB, 0xFF],
+            platform_quote: vec![],
+        };
+        let endorsement = Endorsement {
+            kind: EndorsementKind::Vcek,
+            data: b"PEM".to_vec(),
+            endorsement_response: None,
+        };
+        let (payload, _) = tee_only_payload_from_evidence(
+            &evidence,
+            Some(&endorsement),
+            &FakePlatformDataSource::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            payload,
+            r#"{"report":"eyJTbnBSZXBvcnQiOiItXzgiLCJWY2VrQ2VydENoYWluIjoiVUVWTiJ9","runtimeData":{"data":"-_8","dataType":"JSON"}}"#
+        );
+    }
+
+    #[test]
+    fn tee_only_payload_tdx_wire_format_is_stable() {
+        use crate::client::CvmEvidence;
+        use crate::report::CvmReportType;
+        let evidence = CvmEvidence {
+            report_type: CvmReportType::TdxVmReport,
+            tee_report: vec![0x00],
+            runtime_claims: None,
+            runtime_data: vec![0xFB, 0xFF],
+            platform_quote: vec![0xFB, 0xFF],
+        };
+        let (payload, _) =
+            tee_only_payload_from_evidence(&evidence, None, &FakePlatformDataSource::default())
+                .unwrap();
+        assert_eq!(
+            payload,
+            r#"{"quote":"-_8","runtimeData":{"data":"-_8","dataType":"JSON"}}"#
+        );
     }
 }

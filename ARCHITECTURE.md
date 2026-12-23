@@ -96,9 +96,11 @@ crates/azure-guest-attestation-sdk/src/
 ├── evidence.rs       # CVM and TPM evidence, PCR entries and TEE proof resolution
 ├── parse.rs          # Stateless parsing functions (no TPM / network)
 ├── guest_attest/
-│   ├── mod.rs        # Attestation types, payload builders, TCG log collection
+│   ├── mod.rs        # Public re-exports, TEE-only payload builders, TCG log collection
 │   ├── provider.rs   # AttestationProvider trait, MaaProvider, LoopbackProvider
 │   └── imds.rs       # IMDS access to platform data (VCEK chain, TD Quote)
+├── maa/
+│   └── request.rs    # MAA guest and TEE-only request types and encoding
 ├── report.rs         # CvmAttestationReport, CvmReportType, RuntimeClaims
 ├── tee_report/
 │   ├── mod.rs        # Pretty-print dispatchers
@@ -193,6 +195,10 @@ a TD Quote is Evidence, whereas a VCEK chain supplies endorsement material.
 `TeeProofInput::resolve` reuses supplied data and requests only missing artifacts
 from a `PlatformDataSource`. The IMDS adapter retrieves those artifacts; it is
 not itself the Endorser.
+
+MAA is one remote verifier. `maa::request` encodes resolved proofs without
+accessing the TPM or IMDS. The existing `client` and `guest_attest` paths
+remain available through re-exports.
 
 ### Provider is an enum, not a trait
 

@@ -30,12 +30,10 @@
 
 use crate::error::SdkError;
 pub use crate::evidence::{CvmEvidence, DeviceEvidence};
-use crate::evidence::{PcrEntry, PlatformDataSource, TeeProof, TeeProofInput, TpmInfo};
+use crate::evidence::{PcrEntry, PlatformDataSource, TeeProofInput, TpmInfo};
 use crate::guest_attest::imds::ImdsPlatformDataSource;
-use crate::guest_attest::{
-    self, GuestAttestationParameters, IsolationEvidence, IsolationInfo, IsolationType, MaaProvider,
-    OsInfo,
-};
+use crate::guest_attest::{self, MaaProvider, OsInfo};
+use crate::maa::request::{GuestAttestationParameters, IsolationInfo, IsolationType};
 use crate::report::{self, CvmAttestationReport, CvmReportType};
 use crate::tpm::attestation;
 use crate::tpm::commands::TpmCommandExt;
@@ -741,24 +739,16 @@ fn build_isolation_info(
             "Unsupported report type for attestation: {report_type:?}"
         ))
     })?;
-    let tee_proof = source.resolve(platform)?;
-    let vm_type = match &tee_proof {
-        TeeProof::Snp { .. } => IsolationType::SevSnp,
-        TeeProof::Tdx { .. } => IsolationType::Tdx,
-    };
-    Ok(IsolationInfo {
-        vm_type,
-        evidence: Some(IsolationEvidence {
-            tee_proof,
-            runtime_data: evidence.runtime_data.clone(),
-        }),
-    })
+    Ok(IsolationInfo::from_proof(
+        source.resolve(platform)?,
+        evidence.runtime_data.clone(),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evidence::FakePlatformDataSource;
+    use crate::evidence::{FakePlatformDataSource, TeeProof};
 
     #[test]
     fn provider_maa_shorthand() {

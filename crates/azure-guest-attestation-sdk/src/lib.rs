@@ -53,6 +53,7 @@ pub mod endorsement;
 pub mod endpoint;
 pub mod error;
 mod evidence;
+mod maa;
 pub mod parse;
 
 // ---- Internal implementation modules (still public for advanced users) -----
