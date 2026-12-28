@@ -158,6 +158,15 @@ pub enum IsolationType {
     TrustedLaunch,
 }
 
+impl From<&TeeProof> for IsolationType {
+    fn from(tee_proof: &TeeProof) -> Self {
+        match tee_proof {
+            TeeProof::Snp { .. } => IsolationType::SevSnp,
+            TeeProof::Tdx { .. } => IsolationType::Tdx,
+        }
+    }
+}
+
 /// Isolation metadata included in attestation requests.
 #[derive(Debug, Clone, Serialize)]
 pub struct IsolationInfo {
@@ -172,10 +181,7 @@ pub struct IsolationInfo {
 impl IsolationInfo {
     /// Assemble isolation metadata from a resolved proof and verbatim runtime data.
     pub(crate) fn from_proof(tee_proof: TeeProof, runtime_data: Vec<u8>) -> Self {
-        let vm_type = match &tee_proof {
-            TeeProof::Snp { .. } => IsolationType::SevSnp,
-            TeeProof::Tdx { .. } => IsolationType::Tdx,
-        };
+        let vm_type = IsolationType::from(&tee_proof);
         Self {
             vm_type,
             evidence: Some(IsolationEvidence {
